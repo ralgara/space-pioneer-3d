@@ -1,0 +1,200 @@
+# Space Pioneer 3D — Agent Brief
+
+## What this project is
+
+A 3D gravity-assist space navigation game, mechanically derived from the 2D game
+[spacehacker](https://github.com/ralgara/spacehacker) (currently at v5.3.1), but built
+as a fully independent codebase. The 2D game continues to evolve separately; this repo
+is not a fork, not a branch — it is a clean-slate 3D prototype.
+
+The goal is to test whether 3D orbital mechanics and a third control axis make the game
+more intellectually and physically challenging without destroying the tight fuel-vs-gravity
+tension that makes the 2D version compelling.
+
+## Core design principles (carry over from 2D)
+
+- **Pure HTML5 Canvas, no frameworks, no build step.** `index.html` + `game.js` + `version.js`.
+  Open in a browser and play. `'use strict'` enforced.
+- **Newtonian gravity:** `F = G·m / r²`, `G = 1950`. Ship feels all bodies. Bodies do NOT
+  feel the ship (one-way gravity).
+- **Fuel is the core constraint.** Every maneuver costs fuel. Running out means a death
+  countdown. Refueling requires reaching objectives. Risk ↔ reward balance is intentional.
+- **No win state.** Continuous waves; difficulty scales with run count and wave number.
+- **60 fps Euler integration,** `dt` capped at 0.05 s.
+- **Procedurally generated maps** per run — different star positions, planet counts, belt
+  density. Seeded RNG for reproducibility if needed.
+
+## 3D design decisions (agreed before this repo was created)
+
+### Projection: fixed dimetric isometric
+- **Never rotate the camera.** The projection is fixed: `screen_x = wx - wz·cos(30°)`,
+  `screen_y = wy - wz·sin(30°)`. Every player has the same frame of reference.
+- The world coordinate system: `+x` right, `+y` up (screen), `+z` toward viewer (depth).
+- **Drop shadows:** every body and the ship cast a faint circle projected onto the `z=0`
+  plane. This is the primary depth-perception cue — do not omit it.
+
+### Controls
+| Key | Action |
+|-----|--------|
+| `W` | Forward thrust (nose direction) |
+| `S` | Retrograde thrust (×0.4) |
+| `A / D` | Yaw (rotate in x/y plane) |
+| `Q / E` | Pitch (tilt thrust vector into/out of z-plane) — new axis |
+| `Shift` | Boost (×2 thrust, ×2 fuel burn) |
+| `Space` | Fire laser |
+| `F` | Emergency fuel tank (+30%, every other run) |
+| `-/=` | Zoom |
+| `` ` `` | Cheat mode |
+| `Tab` | Settings panel |
+| `R` | Restart run |
+| `Esc` | Pause |
+
+### Ship orientation model
+The ship has a 3D orientation vector `(sin(yaw)·cos(pitch), -cos(yaw)·cos(pitch), sin(pitch))`.
+Yaw and pitch are the only degrees of freedom — no roll. Thrust always acts along this vector.
+
+### What 3D buys the player
+- Pass *over* or *under* a planet instead of always going around — new trajectory options
+- Orbital inclination: approach angles that don't exist in 2D
+- Z-separation: navigate through crowded multi-star systems by going above/below the plane
+- Comets/asteroids on crossing inclinations — much harder to read and dodge
+
+### Depth perception rules
+1. Drop shadow on z=0 plane (mandatory)
+2. Bodies at lower z (behind the plane) are rendered slightly dimmer
+3. Trajectory preview (cheat mode) rendered as a 3D curve with perspective foreshortening
+4. The ship's pitch angle shown on HUD as a small arc indicator
+
+## World generation
+
+Multi-star systems (same as 2D v4+):
+- `systemCount` ≈ `MAP/4500`, clamped 2–7
+- Minimum star separation: `max(4000, MAP×0.30)`
+- Per-system: typed star, 3–5 planets on ring orbits, 1–4 moons per planet, asteroid belt
+- Ship spawns in interstellar space (>2000 world units from any star, >14% from map edge)
+- Planets, moons, stations are stationary (not true N-body). The ship is the only integrated particle.
+
+**3D extension:** Bodies are placed in the `z=0` plane initially. Moons and asteroids may
+be given small z-offsets (±200 world units) for visual interest and to create above/below
+challenges, but planet and star z-positions stay at 0 so the map plane is predictable.
+
+## Physics constants (same as 2D unless noted)
+
+```javascript
+const G          = 1950;
+const SHIP_R     = 8;          // collision radius, world units
+const DRAW_SCALE = 2.5;        // visual radius = body.radius * DRAW_SCALE
+const THRUST     = 420;
+const BOOST_MULT = 2;
+const FUEL_RATE  = 55;         // fuel/s at normal thrust
+const FUEL_BOOST = 135;        // fuel/s at boost
+const DEAD_DRIFT = 8;          // seconds after fuel=0 before death
+```
+
+## CONFIG object (runtime settings, adjustable via Tab panel)
+
+```javascript
+const CONFIG = {
+  gravMult:        1.0,
+  cometRate:       1.0,
+  music:           true,
+  showFPS:         false,
+  fuelMax:         1000,
+  refuelMult:      1.0,
+  mapSize:         12000,
+  bodyDensity:     1.0,
+  gravContours:    false,   // cheat: iso-acceleration curves
+  gravVectorScale: 1.0,     // cheat: grav arrow length
+  fieldLineDensity:1.0,     // contour grid density
+};
+```
+
+## Audio (Web Audio API synthesis, no files)
+
+- Chord progression: Am → F → C → G (arpeggiated, sparse lead)
+- Thrust: bandpass white noise, ramped by `nGain`
+- Boost: 46 Hz sine oscillator, `boostGain`
+- Chime: triangle wave chord on objective complete
+- Edge alarm: square wave sweep on map boundary warning
+- Laser: sine sweep 1400→200 Hz
+- Death: sine sweep 220→40 Hz
+
+## Rendering notes
+
+### 2D reference rendering order (adapt for 3D z-sort)
+1. Background fill (`#020818`)
+2. Background stars (twinkling, layered)
+3. Camera transform (translate to cam center, scale by zoom, translate by -cam)
+4. Background stars in world space
+5. Nebula / edge-of-space effect
+6. SOI circles (cheat)
+7. Gravity contours (cheat)
+8. Bodies (stars, planets, moons, asteroids)
+9. Comets
+10. Objective markers
+11. Lasers
+12. Boost trail
+13. Ship
+14. Gravity vector arrow (cheat)
+15. (restore camera transform)
+16. Vignette overlay
+17. Docking animation HUD
+18. Trajectory preview (cheat)
+19. HUD (fuel bar, objectives, wave, etc.)
+
+**In 3D:** replace step 3 with `applyIsoCamera()`. Sort bodies by `z + screen_y` for
+painter's algorithm ordering. Drop shadows go between bodies and the background.
+
+### Sprite assets (from spacehacker)
+- `assets/ship.webp` — 512×512, nose pointing upward, transparent bg
+- `assets/station.webp` — 512×512, sci-fi station, transparent bg
+- `assets/asteroid.webp` — 512×512, transparent bg
+
+These can be copied from the spacehacker repo. The ship sprite will need a pitch-angle
+visual indicator since the sprite itself is 2D.
+
+## Objective system (same as 2D)
+
+| Type | Completion | Notes |
+|------|-----------|-------|
+| `reach` | Dock with station (slow approach from nose/tail, within speed limit) | Snaps ship, animates refuel cable |
+| `collect` | Proximity to resource pod | Spinning double-hexagon, no docking |
+| `mine` | Hold mining arm on asteroid 3s | ARM_LEN safety distance |
+| `orbit` | Maintain orbit around planet 5s | Speed+distance check |
+| `slingshot` | Pass within SOI of N planets at high speed | Checks completed set |
+
+**Risk multiplier:** `riskMult(x,y,z)` — grav field strength + distance + nearby asteroid
+density → 1.0–3.8× fuel reward scaling. Labels show ⚡RISK / ⚡HIGH RISK / ⚡DANGER.
+
+## What is NOT carried over (intentional clean slate)
+
+- The 2D nebula edge-of-space rendering (revisit for 3D — a Z-bounded "ceiling" and "floor"
+  might be more interesting than the red wall)
+- Mining arm rendering (needs 3D update)
+- The docking alignment check (nose/tail in 2D) — 3D needs a 3D alignment vector check
+
+## Version scheme
+
+Start at `v0.1.0`. This is a prototype. Don't tag stable releases until mechanics are
+validated. Use `version.js` with `window.GAME_VER`.
+
+## Suggested first milestone (v0.1.0)
+
+Get a single star + 3 planets + ship on screen with working 3D controls and gravity:
+1. `world2screen(x,y,z)` → `{sx, sy}` isometric projection
+2. Ship with yaw + pitch controls, thrust, gravity from one star
+3. Drop shadows for ship and star
+4. Fuel bar HUD
+5. Death on collision or fuel exhaustion
+6. Trajectory preview in cheat mode (3D curve projected to screen)
+
+Do not add objectives, audio, settings, or procedural generation until controls and
+depth-perception feel right. The v0.1.0 goal is: *can a player intuitively understand
+where they are in 3D space and make meaningful orbital maneuvers?*
+
+## Repository notes
+
+- GitHub remote will be `github.com/ralgara/space-pioneer-3d`
+- Default branch: `main`
+- No CI, no package.json, no node_modules — pure browser game
+- Commit messages: `vX.Y.Z: short description` or `feat/fix: description`
