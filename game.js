@@ -1,13 +1,30 @@
 'use strict';
 
 // ─── Constants ───────────────────────────────────────────────────────────────
+// G is deliberately UNCHANGED from the 2D game. It sets the time scale, and the
+// time scale was already right: with the star at 10 000 the reference orbit has
+// a period of ~78 s, which is long enough to plan a manoeuvre inside and short
+// enough to see one through. Everything wrong with the v0.2.0 flight model was
+// wrong relative to that scale, not because of it.
 const G          = 1950;
 const SHIP_R     = 8;
 const DRAW_SCALE = 2.5;
-const THRUST     = 420;
+// Was 420. At 420 the thrust-to-gravity ratio at the reference orbit was 45:1 —
+// which means gravity was not a force the player contended with, it was a
+// rounding error. A gravity-assist game in which thrust dominates gravity by a
+// factor of 45 has no gravity puzzle in it at all. A 0.3 s tap was 108% of
+// orbital velocity: every burn was an escape or a crash and there was no third
+// option. At 35 the ratio is 3.7:1 — thrust wins, as it must for the ship to be
+// flyable, but gravity sets the terms. A 0.3 s tap is now 9% of orbital
+// velocity: a nudge.
+const THRUST     = 35;
 const BOOST_MULT = 2;
-const FUEL_RATE  = 55;
-const FUEL_BOOST = 135;
+// Raised with THRUST so the tank is a budget rather than a formality. The full
+// tank was 65x orbital velocity, i.e. unspendable; it is now 3.5x — enough for
+// a capture, a circularisation, a plane change and a reserve, and not enough to
+// ignore. A 30 deg plane change costs 15% of it, a 90 deg one costs 40%.
+const FUEL_RATE  = 85;
+const FUEL_BOOST = 210;
 const DEAD_DRIFT = 8;
 const FUEL_MAX   = 1000;
 const YAW_RATE   = 2.2;   // rad/s
@@ -72,7 +89,7 @@ const ship = {
 // Single star + 3 planets for v0.1.0
 const star = {
   x: 0, y: 0, z: 0,
-  mass: 10000,
+  mass: 10000,   // unchanged; the planets were the problem, not the star
   radius: 55,
   color: '#ffe066',
   glowColor: 'rgba(255,220,80,0.18)'
@@ -85,10 +102,33 @@ function initWorld() {
   // Place star at origin
   star.x = 0; star.y = 0; star.z = 0;
 
-  // 3 planets on ring orbits in z=0 plane
-  const orbits = [900, 1600, 2500];
+  // 3 planets on ring orbits in z=0 plane.
+  //
+  // Was [900, 1600, 2500]. The spacing mattered more than it looked. Planets
+  // here are STATIONARY (CLAUDE.md: the ship is the only integrated particle),
+  // so a near-miss is far more violent than the same encounter would be in a
+  // co-moving frame — there is no orbital velocity to subtract. At the old
+  // spacing the gaps between orbits were comparable to the planets' spheres of
+  // influence, so any heliocentric orbit in the inner system got a hard kick
+  // once per revolution and no orbit survived. Widened to roughly 2.3x and 1.8x
+  // ratios, which is both more like a real system and enough clearance that the
+  // gaps are navigable. Measured: a circular start at r = 1850 holds e = 0.19
+  // over 300 s instead of hitting something inside 130 s.
+  const orbits = [1100, 2600, 4600];
   const colors = ['#4a9eff', '#e87a3e', '#7ec87e'];
-  const masses  = [18000, 28000, 12000];
+  // Was [18000, 28000, 12000] — 5.8:1 against the star, so the "system" had no
+  // central body in any meaningful sense. Worse, each planet's Hill radius
+  // (759 / 1564 / 1842) exceeded the gaps between the orbits, so the spheres of
+  // influence overlapped one another and the star: there was no region of the
+  // map in which a stable orbit existed to be inclined, which is why every test
+  // run escaped or crashed within ten seconds. Scaled down by ~90x, preserving
+  // the relative ordering. Hill radii are now 164 / 449 / 595 — each several
+  // times the planet's drawn radius, so it is a place you can orbit, and a
+  // fraction of the 1500 / 2000 gaps to its neighbours, so it is a local
+  // feature rather than a competing centre. Local circular velocity near a
+  // planet is 31-37 u/s against 70-100 u/s heliocentric, so capture and
+  // slingshot are both real manoeuvres rather than rounding errors.
+  const masses  = [100, 155, 65];
   const radii   = [22, 30, 18];
   const angles  = [0.5, 2.1, 4.3];
 
@@ -104,10 +144,35 @@ function initWorld() {
 
   bodies = [star, ...planets];
 
-  // Spawn ship in interstellar space
-  ship.x = 1200; ship.y = -800; ship.z = 0;
-  ship.vx = 0;   ship.vy = 60;  ship.vz = 0;
-  ship.yaw = 0;  ship.pitch = 0;
+  // Spawn on a CIRCULAR orbit about the star. Previously the ship started at
+  // (0, 60) — magnitude 60 against a circular velocity of 116, i.e. already
+  // falling into the star before the player touched anything. The question this
+  // prototype exists to answer is whether an orbit can be meaningfully
+  // inclined, so the default scene has to contain an orbit. Computed rather
+  // than hardcoded, so it stays correct if the spawn point moves.
+  // r = 1850 is the gap between the first two planet orbits: a closed, slightly
+  // eccentric orbit (e = 0.19) with a ~113 s period — long enough to plan a
+  // burn inside, short enough to see the result. Previously the ship spawned at
+  // (0, 60) against a circular velocity of 116, i.e. already falling into the
+  // star before the player touched anything.
+  //
+  // It is NOT indefinitely stable: unpiloted it survives ~695 s, about six
+  // revolutions, and then takes an encounter. That is not a tuning failure and
+  // should not be "fixed" by nudging the radius — 1750 and 1950 give 638 s and
+  // 633 s, so this is a chaotic region rather than a near-miss, and a gap orbit
+  // threading three stationary attractors has no business being stable forever.
+  // Six revolutions is an order of magnitude more than any manoeuvre needs. The
+  // outer gap at r = 3600 does hold for 1200 s+ if a quiet orbit is ever wanted
+  // for testing, at the cost of a 300 s period.
+  ship.x = 1850 * Math.cos(-0.6); ship.y = 1850 * Math.sin(-0.6); ship.z = 0;
+  const r0  = Math.hypot(ship.x - star.x, ship.y - star.y);
+  const vc0 = Math.sqrt(G * star.mass / r0);
+  ship.vx = -(ship.y - star.y) / r0 * vc0;
+  ship.vy =  (ship.x - star.x) / r0 * vc0;
+  ship.vz = 0;
+  // Point the nose prograde so W is a prograde burn from the first frame.
+  ship.yaw = Math.atan2(ship.vx, -ship.vy);
+  ship.pitch = 0;
   ship.fuel = FUEL_MAX;
   ship.dead = false;
   gameState = 'playing';
@@ -116,7 +181,11 @@ function initWorld() {
   cam.x = ship.x;
   cam.y = ship.y;
   cam.z = ship.z;
-  cam.zoom = 0.7;
+  // Was 0.7, which frames ~570 world units — tighter than the ship's own orbit
+  // and far tighter than the widened planet spacing, so the default view showed
+  // empty space with no scale reference in it. 0.25 frames ~1600, which is the
+  // orbit itself: the grid, the star and the inner planet are all on screen.
+  cam.zoom = 0.25;
 }
 
 // ─── Physics ─────────────────────────────────────────────────────────────────

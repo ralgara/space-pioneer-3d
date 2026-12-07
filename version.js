@@ -1,1 +1,1 @@
-window.GAME_VER = 'v0.2.0';
+window.GAME_VER = 'v0.2.1';

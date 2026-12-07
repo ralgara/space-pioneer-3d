@@ -88,18 +88,57 @@ Multi-star systems (same as 2D v4+):
 be given small z-offsets (±200 world units) for visual interest and to create above/below
 challenges, but planet and star z-positions stay at 0 so the map plane is predictable.
 
-## Physics constants (same as 2D unless noted)
+## Physics constants (retuned at v0.2.1 — no longer "same as 2D")
 
 ```javascript
-const G          = 1950;
+const G          = 1950;       // unchanged from 2D; it sets the time scale
 const SHIP_R     = 8;          // collision radius, world units
 const DRAW_SCALE = 2.5;        // visual radius = body.radius * DRAW_SCALE
-const THRUST     = 420;
+const THRUST     = 35;         // was 420 (2D value)
 const BOOST_MULT = 2;
-const FUEL_RATE  = 55;         // fuel/s at normal thrust
-const FUEL_BOOST = 135;        // fuel/s at boost
+const FUEL_RATE  = 85;         // was 55
+const FUEL_BOOST = 210;        // was 135
 const DEAD_DRIFT = 8;          // seconds after fuel=0 before death
 ```
+
+**The 2D thrust value does not survive the move to 3D, and it is worth being
+explicit about why.** At `THRUST = 420` the thrust-to-gravity ratio at the
+reference orbit was 45:1. A game whose central premise is gravity as the puzzle
+cannot have thrust outweigh gravity 45-fold — gravity stops being a force the
+player contends with and becomes a rounding error. A 0.3 s tap was 108% of
+orbital velocity, so every burn was an escape or a crash with no third option,
+and the full fuel tank was 65x orbital velocity, i.e. unspendable.
+
+At 35 the ratio is 3.7:1, a 0.3 s tap is 9% of orbital velocity, and the tank is
+3.5x orbital velocity. Measured consequences: a 30 deg plane change costs 15% of
+the tank, a 90 deg one costs 40%, and a plane change large enough to escape the
+system is reachable — so the manoeuvre has a ceiling as well as a price.
+
+### Scene scale (v0.2.1)
+
+| | v0.1.0 | v0.2.1 |
+|---|---|---|
+| Star mass | 10 000 | 10 000 (unchanged) |
+| Planet masses | 18 000 / 28 000 / 12 000 | 100 / 155 / 65 |
+| Planet:star | 5.8 : 1 **against** the star | 1 : 32 |
+| Orbit radii | 900 / 1600 / 2500 | 1100 / 2600 / 4600 |
+| Planet Hill radii | 759 / 1564 / 1842 (overlapping) | 164 / 449 / 595 |
+| Ship spawn | r = 1442, v = 60 (half circular) | r = 1850, circular |
+| Default zoom | 0.7 | 0.25 |
+
+Spacing matters more than it looks, because **planets here are stationary** —
+the ship is the only integrated particle. A near-miss is therefore far more
+violent than the same encounter in a co-moving frame; there is no orbital
+velocity to subtract. At the old spacing each planet's sphere of influence was
+wider than the gap to its neighbours, so no heliocentric orbit in the inner
+system survived a single revolution unperturbed.
+
+The spawn orbit is **not** indefinitely stable: unpiloted it holds for ~695 s,
+about six revolutions, then takes an encounter. Neighbouring radii do no better
+(1750 -> 638 s, 1950 -> 633 s), so this is a chaotic region, not a near-miss, and
+it should not be "fixed" by nudging the radius. Six revolutions is an order of
+magnitude more than any manoeuvre needs. The outer gap at r = 3600 holds past
+1200 s if a quiet orbit is wanted for testing, at the cost of a 300 s period.
 
 ## CONFIG object (runtime settings, adjustable via Tab panel)
 
