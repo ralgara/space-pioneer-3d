@@ -40,14 +40,24 @@ tension that makes the 2D version compelling.
 | `S` | Retrograde thrust (×0.4) |
 | `A / D` | Yaw (rotate in x/y plane) |
 | `Q / E` | Pitch (tilt thrust vector into/out of z-plane) — new axis |
+| `X` | Level off — drive pitch back to 0, held, at `PITCH_RATE` |
 | `Shift` | Boost (×2 thrust, ×2 fuel burn) |
-| `Space` | Fire laser |
-| `F` | Emergency fuel tank (+30%, every other run) |
+| `Space` | Fire laser *(not implemented)* |
+| `F` | Emergency fuel tank (+30%, every other run) *(not implemented)* |
 | `-/=` | Zoom |
+| `G` | Reference grid on the z=0 plane |
+| `P` | Projection: oblique ⇄ isometric |
 | `` ` `` | Cheat mode |
-| `Tab` | Settings panel |
+| `Tab` | Settings panel *(not implemented)* |
 | `R` | Restart run |
 | `Esc` | Pause |
+
+`PITCH_MAX` is a full quarter turn (`Math.PI / 2`), so the thrust vector reaches
+every direction on the sphere. It was `Math.PI / 2.5` (72°), which left an 18°
+cone around the z axis unreachable — and since there is no roll, there was no way
+to compose a rotation around the gap. There is deliberately **no roll control**:
+rolling a symmetric point-mass thruster does not change where thrust goes, so
+yaw + pitch is already a complete parameterisation of thrust direction.
 
 ### Ship orientation model
 The ship has a 3D orientation vector `(sin(yaw)·cos(pitch), -cos(yaw)·cos(pitch), sin(pitch))`.

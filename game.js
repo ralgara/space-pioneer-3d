@@ -12,7 +12,12 @@ const DEAD_DRIFT = 8;
 const FUEL_MAX   = 1000;
 const YAW_RATE   = 2.2;   // rad/s
 const PITCH_RATE = 1.8;   // rad/s
-const PITCH_MAX  = Math.PI / 2.5;
+// Full quarter turn. At 2.5 (72 deg) there was an 18 deg cone around the z axis
+// that could not be aimed into at all — and with no roll there is no way to
+// compose a rotation around the gap, so "burn straight up out of the plane" was
+// simply not expressible. cos(pitch) goes to 0 at the limit, which is correct:
+// thrust becomes purely vertical. Nothing downstream divides by it.
+const PITCH_MAX  = Math.PI / 2;
 
 // ─── Isometric projection ────────────────────────────────────────────────────
 // screen_x = wx - wz * cos(30°)
@@ -20,7 +25,25 @@ const PITCH_MAX  = Math.PI / 2.5;
 const ISO_CX = Math.cos(Math.PI / 6);  // cos 30°
 const ISO_SX = Math.sin(Math.PI / 6);  // sin 30°
 
+// CLAUDE.md calls this "isometric", but it is not: it is a CAVALIER OBLIQUE
+// projection. It leaves the x/y plane completely untouched (at z=0, sx=wx and
+// sy=wy) and shears only the z axis. The ground plane therefore draws face-on,
+// as square graph paper, and the whole scene reads flat — because it IS a 2D
+// top-down view with a z-shear bolted onto it.
+//
+// 'iso' is the real thing: rotate the ground plane as well, so both world axes
+// run diagonally and z runs straight up the screen. The grid becomes diamonds,
+// a body's shadow sits directly below it, and height reads without being
+// decoded. Toggle with P to compare.
+let projMode = 'oblique';   // 'oblique' (CLAUDE.md spec) | 'iso' (true isometric)
+
 function world2screen(wx, wy, wz) {
+  if (projMode === 'iso') {
+    return {
+      sx: (wx - wy) * ISO_CX,
+      sy: (wx + wy) * ISO_SX - wz
+    };
+  }
   return {
     sx: wx - wz * ISO_CX,
     sy: wy - wz * ISO_SX
@@ -135,12 +158,25 @@ function updatePhysics(dt) {
   const yawRight  = keys['KeyD'];
   const pitchUp   = keys['KeyQ'];
   const pitchDown = keys['KeyE'];
+  const levelOff  = keys['KeyX'];
 
   // Yaw / pitch
   if (yawLeft)   ship.yaw   -= YAW_RATE   * dt;
   if (yawRight)  ship.yaw   += YAW_RATE   * dt;
   if (pitchUp)   ship.pitch  = Math.min(PITCH_MAX,  ship.pitch + PITCH_RATE * dt);
   if (pitchDown) ship.pitch  = Math.max(-PITCH_MAX, ship.pitch - PITCH_RATE * dt);
+
+  // Level off. The whole premise of the game is a predictable z=0 map plane, so
+  // "put me back on it" needs to be a control and not an eyeballing exercise
+  // against a two-digit readout. Held, at the same rate Q/E move pitch, so it
+  // feels like the same control — and it lands exactly on zero rather than
+  // dithering across it.
+  if (levelOff && ship.pitch !== 0) {
+    const dp = PITCH_RATE * dt;
+    ship.pitch = Math.abs(ship.pitch) <= dp
+      ? 0
+      : ship.pitch - Math.sign(ship.pitch) * dp;
+  }
 
   // Thrust
   if ((thrusting || retro) && ship.fuel > 0) {
@@ -382,6 +418,71 @@ function drawShip() {
   ctx.restore();
 }
 
+// ─── Reference grid on the z=0 plane ────────────────────────────────────────
+// Floating bodies on black have nothing to be seen against. The grid IS the map
+// plane: it is the surface every drop shadow lands on, and without it the shadow
+// offset is the only depth information on screen.
+//
+// Note what this projection does to it. world2screen leaves z=0 untouched
+// (sx = wx, sy = wy), so the ground plane draws as a face-on square grid, not a
+// receding one. That is inherent to the oblique projection CLAUDE.md specifies:
+// the plane is undistorted and ONLY off-plane things get sheared. Depth here is
+// carried entirely by displacement off the grid, never by the grid itself.
+const GRID_STEPS = [200, 400, 800, 1600, 3200, 6400, 12800];
+let showGrid = true;
+
+function drawGrid() {
+  if (!showGrid) return;
+
+  // Pick the coarsest spacing that still keeps lines ~28px apart on screen.
+  let step = GRID_STEPS[GRID_STEPS.length - 1];
+  for (const g of GRID_STEPS) {
+    if (g * cam.zoom >= 28) { step = g; break; }
+  }
+
+  // Enough half-extent to cover the viewport in either projection, capped so a
+  // wide zoom-out cannot turn this into thousands of strokes.
+  const reach = Math.hypot(W, H) / cam.zoom;
+  const n = Math.min(70, Math.ceil(reach / step));
+  const gx0 = Math.round(cam.x / step) * step;
+  const gy0 = Math.round(cam.y / step) * step;
+  const span = n * step;
+
+  ctx.save();
+  ctx.lineWidth = 1;
+
+  const line = (ax, ay, bx, by, axis) => {
+    const a = worldToCanvas(ax, ay, 0);
+    const b = worldToCanvas(bx, by, 0);
+    ctx.beginPath();
+    ctx.moveTo(a.cx, a.cy);
+    ctx.lineTo(b.cx, b.cy);
+    ctx.strokeStyle = axis;
+    ctx.stroke();
+  };
+
+  for (let i = -n; i <= n; i++) {
+    const gx = gx0 + i * step;
+    const gy = gy0 + i * step;
+    const majX = Math.round(gx / step) % 5 === 0;
+    const majY = Math.round(gy / step) % 5 === 0;
+    line(gx, gy0 - span, gx, gy0 + span,
+         gx === 0 ? 'rgba(120,200,255,0.34)'
+                  : 'rgba(90,140,200,' + (majX ? 0.15 : 0.07) + ')');
+    line(gx0 - span, gy, gx0 + span, gy,
+         gy === 0 ? 'rgba(120,200,255,0.34)'
+                  : 'rgba(90,140,200,' + (majY ? 0.15 : 0.07) + ')');
+  }
+
+  // Scale legend, so the grid is a ruler and not just texture. It goes in the
+  // top-left readout column: the bottom-left hint list grows as controls are
+  // added, and anything parked near it eventually lands on top of a control.
+  ctx.fillStyle = 'rgba(100,140,190,0.6)';
+  ctx.font = '10px monospace';
+  ctx.fillText('GRID ' + step + 'u  z=0  [' + projMode + ']', 18, 84);
+  ctx.restore();
+}
+
 function drawBackground() {
   ctx.fillStyle = '#020818';
   ctx.fillRect(0, 0, W, H);
@@ -492,7 +593,7 @@ function drawHUD() {
   // Controls hint (bottom left)
   ctx.fillStyle = '#334466';
   ctx.font = '10px monospace';
-  const hints = ['W/S thrust', 'A/D yaw', 'Q/E pitch', 'Shift boost', '` cheat', 'R restart', 'Esc pause'];
+  const hints = ['W/S thrust', 'A/D yaw', 'Q/E pitch', 'X level off', 'Shift boost', '-/= zoom', 'G grid', 'P projection', '` cheat', 'R restart', 'Esc pause'];
   hints.forEach((h, i) => ctx.fillText(h, pad, H - pad - (hints.length - 1 - i) * 14));
 }
 
@@ -533,6 +634,9 @@ function render(timestamp) {
 
   // Draw background (no camera transform)
   drawBackground();
+
+  // The z=0 reference plane, under everything else.
+  drawGrid();
 
   // Sort bodies by z + screen_y (painter's algorithm)
   const sorted = [...bodies].sort((a, b) => {
@@ -579,6 +683,12 @@ function onKeyDown(e) {
 
   if (e.code === 'Backquote') {
     cheatMode = !cheatMode;
+  }
+  if (e.code === 'KeyG') {
+    showGrid = !showGrid;
+  }
+  if (e.code === 'KeyP') {
+    projMode = projMode === 'iso' ? 'oblique' : 'iso';
   }
   if (e.code === 'KeyR') {
     initWorld();
