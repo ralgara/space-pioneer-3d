@@ -52,7 +52,56 @@ const ISO_SX = Math.sin(Math.PI / 6);  // sin 30°
 // run diagonally and z runs straight up the screen. The grid becomes diamonds,
 // a body's shadow sits directly below it, and height reads without being
 // decoded. Toggle with P to compare.
-let projMode = 'oblique';   // 'oblique' (CLAUDE.md spec) | 'iso' (true isometric)
+// 'persp' is a FIXED perspective camera and is the default. Neither orthographic
+// mode converges — no vanishing point, so nothing on screen can say that one
+// part of the scene is further away than another, and the result reads flat no
+// matter how good the shadows are. The two orthographic modes are kept because
+// the comparison is the whole argument, and because CLAUDE.md specifies one of
+// them.
+//
+// CLAUDE.md's actual design rule — "never rotate the camera, every player has
+// the same frame of reference" — survives intact: the eye sits at a FIXED
+// azimuth and elevation and only ever translates to follow the ship. What is
+// abandoned is orthographic projection, not the fixed frame.
+let projMode = 'persp';   // 'persp' (default) | 'oblique' (CLAUDE.md spec) | 'iso'
+
+// Eye placement. Azimuth and elevation are constants, never player-controlled.
+const CAM_AZ   = Math.PI / 4;        // 45 deg around z
+const CAM_EL   = 34 * Math.PI / 180; // 34 deg above the z=0 plane
+// Eye distance is tied to zoom (DIST = CAM_DIST / zoom) for two reasons: it
+// keeps the perspective strength constant relative to the viewport at every
+// zoom level, and it guarantees the scene stays in front of the near plane when
+// the player zooms out — a fixed eye distance puts the camera inside the grid.
+const CAM_DIST = 1100;
+const CAM_NEAR = 1;
+
+// Basis, recomputed only when the eye moves (i.e. every frame, cheaply).
+const camBasis = { fx:0, fy:0, fz:0, rx:0, ry:0, rz:0, ux:0, uy:0, uz:0,
+                   ex:0, ey:0, ez:0, focal:1 };
+
+function updateCamBasis() {
+  const dist = CAM_DIST / cam.zoom;
+  const ce = Math.cos(CAM_EL), se = Math.sin(CAM_EL);
+  // Offset from the look-at point to the eye.
+  const ox = ce * Math.sin(CAM_AZ), oy = ce * Math.cos(CAM_AZ), oz = se;
+  camBasis.ex = cam.x + ox * dist;
+  camBasis.ey = cam.y + oy * dist;
+  camBasis.ez = cam.z + oz * dist;
+  const fx = -ox, fy = -oy, fz = -oz;             // unit: eye -> look-at
+  // right = up_world x forward, so +x lands on the right of the screen.
+  let rx = -fy, ry = fx, rz = 0;
+  const rl = Math.hypot(rx, ry, rz) || 1;
+  rx /= rl; ry /= rl; rz /= rl;
+  // up = forward x right, so +z lands at the top of the screen and +y below.
+  const ux = fy*rz - fz*ry, uy = fz*rx - fx*rz, uz = fx*ry - fy*rx;
+  camBasis.fx = fx; camBasis.fy = fy; camBasis.fz = fz;
+  camBasis.rx = rx; camBasis.ry = ry; camBasis.rz = rz;
+  camBasis.ux = ux; camBasis.uy = uy; camBasis.uz = uz;
+  // focal == dist makes the on-screen scale at the look-at point exactly
+  // cam.zoom, so every zoom value, grid step and sprite size tuned against the
+  // orthographic modes carries over unchanged.
+  camBasis.focal = dist;
+}
 
 function world2screen(wx, wy, wz) {
   if (projMode === 'iso') {
@@ -326,19 +375,64 @@ function computeTrajectory(steps, stepDt) {
 }
 
 // ─── Rendering helpers ───────────────────────────────────────────────────────
-function applyCamera() {
-  ctx.translate(W / 2, H / 2);
-  ctx.scale(cam.zoom, cam.zoom);
-  ctx.translate(-cam.x, -cam.y);
+// Every projection returns the same shape:
+//   cx, cy  canvas position
+//   s       LOCAL scale at that point, px per world unit. In the orthographic
+//           modes this is just cam.zoom everywhere; under perspective it falls
+//           off with depth, which is what makes a radius or a line width recede.
+//           Callers must use this instead of cam.zoom — that substitution is
+//           most of what porting the camera consists of.
+//   vis     false when the point is behind the near plane. Callers skip it.
+function worldToCanvas(wx, wy, wz) {
+  if (projMode !== 'persp') {
+    const { sx, sy } = world2screen(wx, wy, wz);
+    const { sx: cx0, sy: cy0 } = world2screen(cam.x, cam.y, cam.z);
+    return {
+      cx: (sx - cx0) * cam.zoom + W / 2,
+      cy: (sy - cy0) * cam.zoom + H / 2,
+      s: cam.zoom, depth: 0, vis: true
+    };
+  }
+  const B = camBasis;
+  const vx = wx - B.ex, vy = wy - B.ey, vz = wz - B.ez;
+  const depth = vx*B.fx + vy*B.fy + vz*B.fz;
+  if (depth < CAM_NEAR) {
+    return { cx: 0, cy: 0, s: 0, depth, vis: false };
+  }
+  const f = B.focal * cam.zoom / depth;
+  return {
+    cx: W / 2 + f * (vx*B.rx + vy*B.ry + vz*B.rz),
+    cy: H / 2 - f * (vx*B.ux + vy*B.uy + vz*B.uz),
+    s: f, depth, vis: true
+  };
 }
 
-function worldToCanvas(wx, wy, wz) {
-  const { sx, sy }    = world2screen(wx, wy, wz);
-  const { sx: cx0, sy: cy0 } = world2screen(cam.x, cam.y, cam.z);
-  return {
-    cx: (sx - cx0) * cam.zoom + W / 2,
-    cy: (sy - cy0) * cam.zoom + H / 2
-  };
+// Painter's algorithm key. LARGER = NEARER the viewer; render ascending.
+// The old key was `z + screen_y`, which is only meaningful under the oblique
+// projection it was written for, and even there it conflated height with depth.
+function depthKey(wx, wy, wz) {
+  if (projMode === 'persp') return -( (wx - camBasis.ex) * camBasis.fx +
+                                      (wy - camBasis.ey) * camBasis.fy +
+                                      (wz - camBasis.ez) * camBasis.fz );
+  if (projMode === 'iso')   return wx + wy + wz;
+  // Oblique: the eye is at +z infinity looking down -z, so depth IS z. Ties
+  // (and CLAUDE.md keeps nearly everything at z=0) break on screen y.
+  return wz * 1e6 + wy;
+}
+
+// Screen-space direction of a world-space vector anchored at a point.
+// drawShip and drawGravVectors previously rotated by ship.yaw in RAW SCREEN
+// SPACE, which is only correct when screen == world — true in oblique, false in
+// iso and false in perspective. Projecting both ends of a short world vector
+// and measuring the angle between them is correct in all three.
+function screenAngle(ox, oy, oz, dx, dy, dz, fallback) {
+  const a = worldToCanvas(ox, oy, oz);
+  const k = 60 / Math.max(cam.zoom, 0.01);   // world length, zoom-independent
+  const b = worldToCanvas(ox + dx*k, oy + dy*k, oz + dz*k);
+  if (!a.vis || !b.vis) return fallback || 0;
+  const ddx = b.cx - a.cx, ddy = b.cy - a.cy;
+  if (Math.hypot(ddx, ddy) < 1e-6) return fallback || 0;  // vector along the eye axis
+  return Math.atan2(ddy, ddx);
 }
 
 // A black shadow on a #020818 page is a shadow nobody can see. The cue has to be
@@ -352,6 +446,7 @@ const SHADOW_FULL = 1200;           // altitude at which fade/spread saturate
 function drawDropShadow(wx, wy, wz, r, alpha) {
   const ground = worldToCanvas(wx, wy, 0);   // the plane position
   const body   = worldToCanvas(wx, wy, wz);  // where it is actually drawn
+  if (!ground.vis || !body.vis) return;
   const hz     = Math.abs(wz);
   const t      = Math.min(1, hz / SHADOW_FULL);
   const rgb    = wz < 0 ? SHADOW_DOWN : SHADOW_UP;
@@ -378,7 +473,9 @@ function drawDropShadow(wx, wy, wz, r, alpha) {
 
   // 2. Puddle on the plane: faint fill, hard rim. The rim is the part that
   //    survives against the background; the fill alone does not.
-  const rx = spread * cam.zoom;
+  // Scale from the GROUND point, not the camera: under perspective the puddle
+  // belongs to the plane and must recede with it.
+  const rx = spread * ground.s;
   ctx.beginPath();
   ctx.ellipse(ground.cx, ground.cy, rx, rx * 0.45, 0, 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(' + rgb + ',' + (fade * 0.10).toFixed(3) + ')';
@@ -389,7 +486,7 @@ function drawDropShadow(wx, wy, wz, r, alpha) {
 
   // 3. Centre dot pins the exact plane position once the ellipse gets wide.
   ctx.beginPath();
-  ctx.arc(ground.cx, ground.cy, Math.max(1, 1.6 * cam.zoom), 0, Math.PI * 2);
+  ctx.arc(ground.cx, ground.cy, Math.max(1, 1.6 * ground.s), 0, Math.PI * 2);
   ctx.fillStyle = 'rgba(' + rgb + ',' + (fade * 0.9).toFixed(3) + ')';
   ctx.fill();
 
@@ -397,8 +494,9 @@ function drawDropShadow(wx, wy, wz, r, alpha) {
 }
 
 function drawStar(b) {
-  const { cx, cy } = worldToCanvas(b.x, b.y, b.z);
-  const r = b.radius * DRAW_SCALE * cam.zoom;
+  const { cx, cy, s, vis } = worldToCanvas(b.x, b.y, b.z);
+  if (!vis) return;
+  const r = Math.max(0.5, b.radius * DRAW_SCALE * s);
 
   // Glow
   const grd = ctx.createRadialGradient(cx, cy, r * 0.3, cx, cy, r * 2.8);
@@ -421,8 +519,9 @@ function drawStar(b) {
 }
 
 function drawPlanet(b) {
-  const { cx, cy } = worldToCanvas(b.x, b.y, b.z);
-  const r = b.radius * DRAW_SCALE * cam.zoom;
+  const { cx, cy, s, vis } = worldToCanvas(b.x, b.y, b.z);
+  if (!vis) return;
+  const r = Math.max(0.5, b.radius * DRAW_SCALE * s);
 
   // Dim slightly if behind z=0
   const dimAlpha = b.z > 0 ? 1.0 : 0.75;
@@ -441,12 +540,22 @@ function drawPlanet(b) {
 }
 
 function drawShip() {
-  const { cx, cy } = worldToCanvas(ship.x, ship.y, ship.z);
-  const sz = 18 * cam.zoom;
+  const { cx, cy, s, vis } = worldToCanvas(ship.x, ship.y, ship.z);
+  if (!vis) return;
+  // Floor the sprite size: at a wide zoom the ship is the one thing that must
+  // stay findable, and unlike a planet it has no glow to locate it by.
+  const sz = Math.max(5, 18 * s);
+
+  // The sprite is drawn nose-up (toward -y on screen), so rotate by the
+  // projected heading plus a quarter turn. Previously this was rotate(ship.yaw)
+  // — world yaw applied directly to the canvas — which pointed the ship wrong
+  // in every projection but oblique, and ignored pitch entirely.
+  const { nx, ny, nz } = shipOrientation();
+  const heading = screenAngle(ship.x, ship.y, ship.z, nx, ny, nz, -Math.PI/2);
 
   ctx.save();
   ctx.translate(cx, cy);
-  ctx.rotate(ship.yaw);
+  ctx.rotate(heading + Math.PI / 2);
 
   // Body
   ctx.beginPath();
@@ -492,11 +601,15 @@ function drawShip() {
 // plane: it is the surface every drop shadow lands on, and without it the shadow
 // offset is the only depth information on screen.
 //
-// Note what this projection does to it. world2screen leaves z=0 untouched
-// (sx = wx, sy = wy), so the ground plane draws as a face-on square grid, not a
-// receding one. That is inherent to the oblique projection CLAUDE.md specifies:
-// the plane is undistorted and ONLY off-plane things get sheared. Depth here is
-// carried entirely by displacement off the grid, never by the grid itself.
+// The grid is also the clearest readout of what each projection does, which is
+// why it was the thing that settled the argument:
+//   oblique  leaves z=0 untouched (sx=wx, sy=wy), so the plane draws as a
+//            FACE-ON square grid. Depth is carried entirely by displacement off
+//            the grid and never by the grid itself.
+//   iso      rotates the plane into diamonds, but still never converges.
+//   persp    the plane recedes. Cell spacing shrinks with distance, which is
+//            the cue neither orthographic mode can produce at any quality of
+//            shadow, because orthographic projections have no vanishing point.
 const GRID_STEPS = [200, 400, 800, 1600, 3200, 6400, 12800];
 let showGrid = true;
 
@@ -520,13 +633,23 @@ function drawGrid() {
   ctx.save();
   ctx.lineWidth = 1;
 
-  const line = (ax, ay, bx, by, axis) => {
-    const a = worldToCanvas(ax, ay, 0);
-    const b = worldToCanvas(bx, by, 0);
+  // Drawn as a polyline rather than a single segment. A straight world line
+  // stays straight under perspective, so the subdivision is not for curvature —
+  // it is so that a line running past the near plane is broken at the clip
+  // instead of being joined across it, which draws a stroke clean across the
+  // viewport.
+  const SEGS = projMode === 'persp' ? 8 : 1;
+  const line = (ax, ay, bx, by, style) => {
+    ctx.strokeStyle = style;
     ctx.beginPath();
-    ctx.moveTo(a.cx, a.cy);
-    ctx.lineTo(b.cx, b.cy);
-    ctx.strokeStyle = axis;
+    let pen = false;
+    for (let k = 0; k <= SEGS; k++) {
+      const t = k / SEGS;
+      const pt = worldToCanvas(ax + (bx - ax) * t, ay + (by - ay) * t, 0);
+      if (!pt.vis) { pen = false; continue; }
+      if (pen) ctx.lineTo(pt.cx, pt.cy);
+      else { ctx.moveTo(pt.cx, pt.cy); pen = true; }
+    }
     ctx.stroke();
   };
 
@@ -549,26 +672,58 @@ function drawGrid() {
   ctx.fillStyle = 'rgba(100,140,190,0.6)';
   ctx.font = '10px monospace';
   ctx.fillText('GRID ' + step + 'u  z=0  [' + projMode + ']', 18, 84);
+  if (projMode !== 'persp') {
+    ctx.fillStyle = 'rgba(255,170,90,0.55)';
+    ctx.fillText('orthographic - no recession  [P]', 18, 96);
+  }
   ctx.restore();
+}
+
+// Background stars live in WORLD space, tiled. They were generated at
+// `Math.random() * W` — screen coordinates, fixed pixels, camera-independent —
+// so the starfield was glued to the monitor and flying produced no background
+// motion whatsoever. Motion parallax is the cheapest depth cue there is and it
+// was absent.
+//
+// Tiled rather than placed once: the field wraps into a cube re-centred on the
+// camera each frame, so it is effectively infinite for a few hundred points and
+// the ship can never fly out of it. Two layers at different z spreads give
+// near-field points that stream past and far-field points that barely move.
+const STAR_TILE = 9000;    // world units; the wrap period
+const STAR_N    = 460;
+
+function wrapTo(v, c, period) {
+  return c + ((((v - c) % period) + period * 1.5) % period) - period / 2;
 }
 
 function drawBackground() {
   ctx.fillStyle = '#020818';
   ctx.fillRect(0, 0, W, H);
 
-  // Static background stars
-  ctx.fillStyle = 'rgba(200,220,255,0.6)';
-  // Use seeded positions stored on first draw
   if (!drawBackground._stars) {
-    drawBackground._stars = Array.from({ length: 200 }, () => ({
-      x: Math.random() * W,
-      y: Math.random() * H,
-      r: Math.random() * 1.2 + 0.3
+    drawBackground._stars = Array.from({ length: STAR_N }, () => ({
+      x: (Math.random() - 0.5) * STAR_TILE,
+      y: (Math.random() - 0.5) * STAR_TILE,
+      z: (Math.random() - 0.5) * 5000,
+      r: Math.random() * 1.1 + 0.35,
+      a: Math.random() * 0.35 + 0.25
     }));
   }
-  for (const s of drawBackground._stars) {
+
+  for (const st of drawBackground._stars) {
+    const wx = wrapTo(st.x, cam.x, STAR_TILE);
+    const wy = wrapTo(st.y, cam.y, STAR_TILE);
+    const pt = worldToCanvas(wx, wy, st.z);
+    if (!pt.vis) continue;
+    if (pt.cx < -8 || pt.cx > W + 8 || pt.cy < -8 || pt.cy > H + 8) continue;
+    // Size is clamped hard: a point that wraps in close to the eye would
+    // otherwise bloom into a disc, which reads as a nearby object rather than
+    // as a star.
+    const r = Math.min(1.8, Math.max(0.35, st.r * (projMode === 'persp'
+      ? pt.s / Math.max(cam.zoom, 1e-3) : 1)));
+    ctx.fillStyle = 'rgba(200,220,255,' + st.a.toFixed(2) + ')';
     ctx.beginPath();
-    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.arc(pt.cx, pt.cy, r, 0, Math.PI * 2);
     ctx.fill();
   }
 }
@@ -581,8 +736,11 @@ function drawTrajectory() {
   for (let i = 1; i < traj.length; i++) {
     const a = traj[i - 1];
     const b = traj[i];
-    const { cx: ax, cy: ay } = worldToCanvas(a.x, a.y, a.z);
-    const { cx: bx, cy: by } = worldToCanvas(b.x, b.y, b.z);
+    const pa = worldToCanvas(a.x, a.y, a.z);
+    const pb = worldToCanvas(b.x, b.y, b.z);
+    if (!pa.vis || !pb.vis) continue;
+    const { cx: ax, cy: ay } = pa;
+    const { cx: bx, cy: by } = pb;
     const alpha = 1 - i / traj.length;
     ctx.strokeStyle = `rgba(0,255,200,${alpha * 0.7})`;
     ctx.beginPath();
@@ -595,17 +753,22 @@ function drawTrajectory() {
 
 function drawGravVectors() {
   if (!cheatMode) return;
-  const { cx, cy } = worldToCanvas(ship.x, ship.y, ship.z);
-  const { ax, ay } = gravAccel(ship.x, ship.y, ship.z);
-  const mag = Math.sqrt(ax*ax + ay*ay) * 200;
-  const angle = Math.atan2(ay, ax);
+  const { cx, cy, s, vis } = worldToCanvas(ship.x, ship.y, ship.z);
+  if (!vis) return;
+  // Was atan2(ay, ax) in raw screen space, with az DISCARDED — so in a game
+  // whose premise is the third axis, the gravity readout was the 2D one and
+  // silently lied whenever the dominant pull was out of plane.
+  const { ax, ay, az } = gravAccel(ship.x, ship.y, ship.z);
+  const mag3 = Math.hypot(ax, ay, az);
+  if (mag3 < 1e-9) return;
+  const angle = screenAngle(ship.x, ship.y, ship.z, ax/mag3, ay/mag3, az/mag3, 0);
+  const len = mag3 * 200 * s;
   ctx.save();
   ctx.strokeStyle = 'rgba(255,80,80,0.7)';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(cx, cy);
-  ctx.lineTo(cx + Math.cos(angle) * mag * cam.zoom,
-             cy + Math.sin(angle) * mag * cam.zoom);
+  ctx.lineTo(cx + Math.cos(angle) * len, cy + Math.sin(angle) * len);
   ctx.stroke();
   ctx.restore();
 }
@@ -662,7 +825,7 @@ function drawHUD() {
   // Controls hint (bottom left)
   ctx.fillStyle = '#334466';
   ctx.font = '10px monospace';
-  const hints = ['W/S thrust', 'A/D yaw', 'Q/E pitch', 'X level off', 'Shift boost', '-/= zoom', 'G grid', 'P projection', '` cheat', 'R restart', 'Esc pause'];
+  const hints = ['W/S thrust', 'A/D yaw', 'Q/E pitch', 'X level off', 'Shift boost', '-/= zoom', 'G grid', 'P persp/obliq/iso', '` cheat', 'R restart', 'Esc pause'];
   hints.forEach((h, i) => ctx.fillText(h, pad, H - pad - (hints.length - 1 - i) * 14));
 }
 
@@ -701,18 +864,18 @@ function render(timestamp) {
     updatePhysics(dt);
   }
 
-  // Draw background (no camera transform)
+  // The eye follows cam, which lerps toward the ship, so the basis is stale by
+  // one frame unless it is rebuilt here — after updatePhysics, before any draw.
+  updateCamBasis();
+
   drawBackground();
 
   // The z=0 reference plane, under everything else.
   drawGrid();
 
-  // Sort bodies by z + screen_y (painter's algorithm)
-  const sorted = [...bodies].sort((a, b) => {
-    const sa = world2screen(a.x, a.y, a.z);
-    const sb = world2screen(b.x, b.y, b.z);
-    return (a.z + sa.sy) - (b.z + sb.sy);
-  });
+  // Painter's algorithm: far to near, by a key that is correct per projection.
+  const sorted = [...bodies].sort(
+    (a, b) => depthKey(a.x, a.y, a.z) - depthKey(b.x, b.y, b.z));
 
   // Drop shadows (z=0 plane). Drawn for EVERY body, including the ones at z=0 —
   // CLAUDE.md keeps stars and planets on the plane, so a `z !== 0` guard meant
@@ -757,7 +920,8 @@ function onKeyDown(e) {
     showGrid = !showGrid;
   }
   if (e.code === 'KeyP') {
-    projMode = projMode === 'iso' ? 'oblique' : 'iso';
+    const order = ['persp', 'oblique', 'iso'];
+    projMode = order[(order.indexOf(projMode) + 1) % order.length];
   }
   if (e.code === 'KeyR') {
     initWorld();

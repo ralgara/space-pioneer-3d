@@ -26,12 +26,50 @@ tension that makes the 2D version compelling.
 
 ## 3D design decisions (agreed before this repo was created)
 
-### Projection: fixed dimetric isometric
-- **Never rotate the camera.** The projection is fixed: `screen_x = wx - wz·cos(30°)`,
-  `screen_y = wy - wz·sin(30°)`. Every player has the same frame of reference.
-- The world coordinate system: `+x` right, `+y` up (screen), `+z` toward viewer (depth).
-- **Drop shadows:** every body and the ship cast a faint circle projected onto the `z=0`
-  plane. This is the primary depth-perception cue — do not omit it.
+### Projection: fixed perspective camera (changed at v0.3.0)
+
+- **Never rotate the camera.** Unchanged, and it is the rule that matters: the eye sits at
+  a **fixed** azimuth (45°) and elevation (34°) and only ever translates to follow the
+  ship. Every player has the same frame of reference. What changed is the projection, not
+  the fixed frame.
+- Eye distance is tied to zoom (`DIST = 1100 / zoom`), and focal length equals eye
+  distance, so the on-screen scale at the look-at point is exactly `cam.zoom`. Every size,
+  zoom value and grid step tuned against the old projection carries over unchanged.
+- The world coordinate system is unchanged: `+x` right, `+y` into the screen, `+z` up.
+- **Drop shadows:** every body and the ship cast a marker on the `z=0` plane — a rim
+  ellipse, a centre dot and a dashed tether up to the body. Still mandatory. The tether is
+  the part that carries the cue; the ellipse alone reads as decoration.
+
+**Why this replaced the previous spec.** The original rule here was
+`screen_x = wx - wz·cos(30°)`, `screen_y = wy - wz·sin(30°)`, described as "fixed
+dimetric isometric". It was neither isometric nor dimetric — it is **cavalier oblique**,
+and at `z = 0` it is the identity map, so the ground plane drew face-on as square graph
+paper. The scene was a 2D top-down view with a z-shear bolted on, and it read exactly that
+way.
+
+The deeper problem was not oblique-versus-isometric. **No orthographic projection
+converges.** With no vanishing point, nothing on screen can say that one part of the scene
+is further away than another, so no quality of drop shadow can make the scene read as a
+space. Measured on a 200-unit grid cell across the visible depth range: both orthographic
+modes give the same 50 px cell at every distance (ratio 1.000, by construction);
+perspective runs 59.2 px to 26.2 px, a 2.26:1 convergence.
+
+Both orthographic modes are kept and reachable with `P`, because the comparison is the
+argument and because the oblique one is what this document used to specify. They carry an
+`orthographic - no recession` note in the HUD. The cost of the change was ~0.27 ms/frame
+against ~0.29 ms/frame for oblique — no measurable difference, and no framework.
+
+**What a projection change touches**, recorded because three of these were live bugs in
+the `iso` mode shipped at v0.2.0 and nobody would have found them by reading the diff:
+1. `worldToCanvas` must return a **local scale** per point, not `cam.zoom`. Every radius,
+   line width and sprite size uses it, or nothing recedes.
+2. Anything that rotates in screen space. `drawShip` did `ctx.rotate(ship.yaw)` — world
+   yaw applied straight to the canvas, correct only when screen ≡ world. Project both ends
+   of a short world vector and measure the angle instead; that is right in all three modes
+   and handles pitch, which the old code ignored.
+3. The painter's sort key. `z + screen_y` is meaningful only under oblique, and even there
+   it conflates height with depth. Each projection needs its own.
+4. A near plane. Lines crossing behind the eye must be broken, not joined across the clip.
 
 ### Controls
 | Key | Action |
@@ -46,7 +84,7 @@ tension that makes the 2D version compelling.
 | `F` | Emergency fuel tank (+30%, every other run) *(not implemented)* |
 | `-/=` | Zoom |
 | `G` | Reference grid on the z=0 plane |
-| `P` | Projection: oblique ⇄ isometric |
+| `P` | Projection: perspective → oblique → isometric (cycles) |
 | `` ` `` | Cheat mode |
 | `Tab` | Settings panel *(not implemented)* |
 | `R` | Restart run |
@@ -70,10 +108,15 @@ Yaw and pitch are the only degrees of freedom — no roll. Thrust always acts al
 - Comets/asteroids on crossing inclinations — much harder to read and dodge
 
 ### Depth perception rules
-1. Drop shadow on z=0 plane (mandatory)
-2. Bodies at lower z (behind the plane) are rendered slightly dimmer
-3. Trajectory preview (cheat mode) rendered as a 3D curve with perspective foreshortening
-4. The ship's pitch angle shown on HUD as a small arc indicator
+1. Perspective recession — the grid converges. This is the primary cue; everything below
+   is a supplement to it, and before v0.3.0 the list started at rule 2 and could not work.
+2. Drop shadow on z=0 plane (mandatory)
+3. Motion parallax. Background stars live in **world** space, tiled, so flying moves them.
+   They were generated at `Math.random() * W` — screen pixels — so the starfield was glued
+   to the monitor and the cheapest depth cue there is was simply absent.
+4. Bodies at lower z (behind the plane) are rendered slightly dimmer
+5. Trajectory preview (cheat mode) rendered as a 3D curve with perspective foreshortening
+6. The ship's pitch angle shown on HUD as a small arc indicator
 
 ## World generation
 
@@ -191,8 +234,11 @@ const CONFIG = {
 18. Trajectory preview (cheat)
 19. HUD (fuel bar, objectives, wave, etc.)
 
-**In 3D:** replace step 3 with `applyIsoCamera()`. Sort bodies by `z + screen_y` for
-painter's algorithm ordering. Drop shadows go between bodies and the background.
+**In 3D:** there is no canvas transform — a perspective divide is per-point, so it cannot
+be expressed as `ctx.scale`/`ctx.translate`. Every draw call projects its own points
+through `worldToCanvas` and scales by the local `s` it returns. Sort bodies with
+`depthKey`, which is per-projection; `z + screen_y` was oblique-only and is gone. Drop
+shadows go between the grid and the bodies.
 
 ### Sprite assets (from spacehacker)
 - `assets/ship.webp` — 512×512, nose pointing upward, transparent bg
