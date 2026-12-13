@@ -291,5 +291,7 @@ where they are in 3D space and make meaningful orbital maneuvers?*
 
 - GitHub remote will be `github.com/ralgara/space-pioneer-3d`
 - Default branch: `main`
-- No CI, no package.json, no node_modules — pure browser game
+- No package.json, no node_modules, no build step — pure browser game
+- `.github/workflows/static.yml` deploys to GitHub Pages on push to `main`; only the files it
+  copies are published, so add any new asset there
 - Commit messages: `vX.Y.Z: short description` or `feat/fix: description`
