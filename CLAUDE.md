@@ -141,13 +141,13 @@ grows. The HUD normalises for display only.
 | `-/=` | Zoom — this is also the camera's **radial** distance (`DIST = 1100 / zoom`) |
 | `G` | Reference grid on the z=0 plane |
 | `P` | Projection: perspective → oblique → isometric (cycles) |
-
-Arrow-key azimuth steps on keydown and **ignores OS auto-repeat** — holding an arrow at
-~30 repeats/s would spin the view uncontrollably. One press, one step.
 | `` ` `` | Cheat mode |
 | `Tab` | Settings panel *(not implemented)* |
 | `R` | Restart run |
 | `Esc` | Pause |
+
+Arrow-key azimuth steps on keydown and **ignores OS auto-repeat** — holding an arrow at
+~30 repeats/s would spin the view uncontrollably. One press, one step.
 
 `PITCH_MAX` is a full quarter turn (`Math.PI / 2`), so the thrust vector reaches
 every direction on the sphere. It was `Math.PI / 2.5` (72°), which left an 18°
