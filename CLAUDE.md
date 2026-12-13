@@ -28,10 +28,10 @@ tension that makes the 2D version compelling.
 
 ### Projection: fixed perspective camera (changed at v0.3.0)
 
-- **Never rotate the camera.** Unchanged, and it is the rule that matters: the eye sits at
-  a **fixed** azimuth (45°) and elevation (34°) and only ever translates to follow the
-  ship. Every player has the same frame of reference. What changed is the projection, not
-  the fixed frame.
+- **The camera never rolls and always points at the ship.** Orientation therefore has
+  exactly two degrees of freedom. Azimuth is player-selectable among **8 fixed 45° steps**;
+  elevation is continuous within **15°–80°**; `Home` returns to the canonical 45° / 34°.
+  Rotation is perspective-only.
 - Eye distance is tied to zoom (`DIST = 1100 / zoom`), and focal length equals eye
   distance, so the on-screen scale at the look-at point is exactly `cam.zoom`. Every size,
   zoom value and grid step tuned against the old projection carries over unchanged.
@@ -70,6 +70,59 @@ the `iso` mode shipped at v0.2.0 and nobody would have found them by reading the
 3. The painter's sort key. `z + screen_y` is meaningful only under oblique, and even there
    it conflates height with depth. Each projection needs its own.
 4. A near plane. Lines crossing behind the eye must be broken, not joined across the clip.
+5. Anything that assumes a *fixed* view direction. The orthographic modes bake theirs into
+   `world2screen`'s 30° shear and into `depthKey`'s `wz * 1e6 + wy` / `wx + wy + wz`, so
+   camera rotation is gated to perspective. Rotating under them would leave the painter's
+   sort silently wrong while the picture still looked plausible.
+
+**HUD positions are a third instance of the same class of bug, and are now structural.**
+Hand-placed `y` constants in the top-left readout column collided twice: the grid legend
+was drawn 4px from the `Q/E pitch` hint and painted over it, hiding a documented control
+from the player; and the fuel-empty banner shifted `SPD`/`PITCH` down by 24px straight
+through the legend — a collision that only appeared once you ran out of fuel, which is
+exactly when nobody is studying the HUD. Every line in that column now goes through one
+advancing cursor in `drawHUD` and cannot overlap by construction. Do not add a hand-placed
+`y` there.
+
+#### Why "never rotate the camera" became "rotate among 8 fixed frames" (v0.4.0)
+
+The original rule was absolute: *never rotate the camera, every player has the same frame
+of reference.* It was weakened deliberately, not forgotten, and the reasoning should
+outlive the decision.
+
+**What the rule was really protecting.** Not the projection, and not aesthetics — the
+control mapping. `A`/`D` yaw is world-space. Under free rotation, "right" on screen stops
+meaning "right" on the keyboard, and that is a worse problem than the one rotation solves.
+Eight discrete frames keep the mapping learnable and keep the rule true in a real if
+weaker sense: everyone shares the same eight. Elevation is left continuous because it does
+not affect the left/right mapping at all.
+
+**On gimbal lock.** There is none, and that is structural rather than lucky. Gimbal lock is
+a three-axis problem — it is what happens when two of three rotation axes align and a
+degree of freedom is lost. With two axes and no roll there is nothing to collide, so
+quaternions would buy nothing here. What does exist is an ordinary coordinate singularity
+at the poles. Measured on the +x axis across elevation:
+
+| elevation | +x projects to | |
+|---|---|---|
+| 34° (home) | `dx +707, dy −395` | |
+| 85° | `dx +707, dy −704` | steep but fine |
+| 90.0° | `dx +707, dy −707` | the pole |
+| **90.1°** | **`dx −707, dy +707`** | **mirrored — an instant 180° roll** |
+| 0.0° | `dx +707, dy 0` | plane edge-on, every depth cue gone |
+
+**No NaN at any elevation, the pole included** — `cos(π/2)` is `6.1e-17` in doubles, never
+`0`, so the normalisation never divides by zero. The failure is a silent sign flip, which
+is worse than a crash. Clamping strictly inside `(0°, 90°)` removes both failures outright,
+and 15°–80° also keeps the z=0 plane readable at both ends.
+
+Note the deliberate asymmetry with the ship's `PITCH_MAX`, which was *raised* to a full
+±90°: thrust direction needs the whole sphere and `cos(pitch) → 0` is harmless there. The
+camera wants the opposite bound for the opposite reason. Same analysis, opposite answers.
+
+**Azimuth is never normalised** into `[0, 2π)`. Wrapping it would make the slew lerp spin
+the long way round whenever a step crossed the seam; `sin`/`cos` do not care how large it
+grows. The HUD normalises for display only.
 
 ### Controls
 | Key | Action |
@@ -82,9 +135,15 @@ the `iso` mode shipped at v0.2.0 and nobody would have found them by reading the
 | `Shift` | Boost (×2 thrust, ×2 fuel burn) |
 | `Space` | Fire laser *(not implemented)* |
 | `F` | Emergency fuel tank (+30%, every other run) *(not implemented)* |
-| `-/=` | Zoom |
+| `←` / `→` | Orbit camera azimuth, 45° steps (perspective only) |
+| `↑` / `↓` | Camera elevation, continuous 15°–80° (perspective only) |
+| `Home` | Reset camera to canonical 45° / 34° |
+| `-/=` | Zoom — this is also the camera's **radial** distance (`DIST = 1100 / zoom`) |
 | `G` | Reference grid on the z=0 plane |
 | `P` | Projection: perspective → oblique → isometric (cycles) |
+
+Arrow-key azimuth steps on keydown and **ignores OS auto-repeat** — holding an arrow at
+~30 repeats/s would spin the view uncontrollably. One press, one step.
 | `` ` `` | Cheat mode |
 | `Tab` | Settings panel *(not implemented)* |
 | `R` | Restart run |

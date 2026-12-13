@@ -65,9 +65,78 @@ const ISO_SX = Math.sin(Math.PI / 6);  // sin 30°
 // abandoned is orthographic projection, not the fixed frame.
 let projMode = 'persp';   // 'persp' (default) | 'oblique' (CLAUDE.md spec) | 'iso'
 
-// Eye placement. Azimuth and elevation are constants, never player-controlled.
-const CAM_AZ   = Math.PI / 4;        // 45 deg around z
-const CAM_EL   = 34 * Math.PI / 180; // 34 deg above the z=0 plane
+// Eye placement. The camera NEVER rolls and always points at the ship, so its
+// orientation has exactly two degrees of freedom: azimuth and elevation.
+//
+// That is why there is no gimbal lock here and no need for quaternions. Gimbal
+// lock is a three-axis problem — it is what happens when two of three rotation
+// axes align and one is lost. With two axes and no roll there is nothing to
+// collide. What does exist is an ordinary coordinate singularity at the poles,
+// and measurement says exactly what it costs:
+//
+//   elevation  +x projects to            what you see
+//   -------------------------------------------------------------------
+//   34 deg     dx +707, dy -395          the default
+//   85 deg     dx +707, dy -704          steep but fine
+//   90.0 deg   dx +707, dy -707          the pole
+//   90.1 deg   dx -707, dy +707          MIRRORED — an instant 180 deg roll
+//    0.0 deg   dx +707, dy    0          plane edge-on; every depth cue gone
+//
+// No NaN at any of these, including exactly at the pole: cos(PI/2) is 6.1e-17
+// in doubles, never 0, so the normalisation below never divides by zero. The
+// failure is a sign flip, not a crash, which is worse — it is silent. Clamping
+// elevation strictly inside (0, 90) removes both failures outright.
+//
+// Note the deliberate asymmetry with the SHIP's PITCH_MAX, which was RAISED to
+// a full +/-90: thrust direction needs the whole sphere and cos(pitch) -> 0 is
+// harmless there. The camera wants the opposite bound, for the opposite
+// reason. Same analysis, opposite conclusions.
+const CAM_EL_MIN  = 15 * Math.PI / 180;
+const CAM_EL_MAX  = 80 * Math.PI / 180;
+const CAM_AZ_HOME = Math.PI / 4;        // 45 deg around z
+const CAM_EL_HOME = 34 * Math.PI / 180; // 34 deg above the z=0 plane
+
+// Azimuth moves in 45 deg steps — eight fixed frames, not free rotation.
+//
+// This is a deliberate weakening of CLAUDE.md's original "never rotate the
+// camera" rather than an abandonment of it. That rule existed because A/D yaw
+// is world-space: rotate the view freely and "right" on screen stops meaning
+// "right" on the keyboard, which is a worse problem than the one rotation
+// solves. Eight learnable frames keep the screen-to-control mapping memorable
+// and keep "every player has the same frame of reference" true in a real if
+// weaker sense — everyone shares the same eight. Elevation stays continuous
+// because it does not affect the left/right mapping at all.
+const CAM_AZ_STEP = Math.PI / 4;
+const CAM_EL_RATE = 0.9;   // rad/s while an arrow is held
+const CAM_SLEW    = 7;     // lerp rate toward the target angles
+
+// az is intentionally UNBOUNDED — never normalised into [0, 2pi). Wrapping it
+// would make the lerp below spin the long way round whenever a step crossed
+// the seam; sin/cos do not care how large it grows.
+const camOrbit = { az: CAM_AZ_HOME, el: CAM_EL_HOME,
+                   azT: CAM_AZ_HOME, elT: CAM_EL_HOME };
+
+function camOrbitHome() {
+  camOrbit.az = camOrbit.azT = CAM_AZ_HOME;
+  camOrbit.el = camOrbit.elT = CAM_EL_HOME;
+}
+
+// Rotation is perspective-only. The two orthographic modes bake the view
+// direction into their constants — world2screen's 30 deg shear, and depthKey's
+// `wz * 1e6 + wy` / `wx + wy + wz` — so turning the eye under them would leave
+// the painter's sort silently wrong while the picture still looked plausible.
+function cameraCanRotate() { return projMode === 'persp'; }
+
+function updateCameraOrbit(dt) {
+  if (cameraCanRotate()) {
+    if (keys['ArrowUp'])   camOrbit.elT += CAM_EL_RATE * dt;
+    if (keys['ArrowDown']) camOrbit.elT -= CAM_EL_RATE * dt;
+    camOrbit.elT = Math.min(CAM_EL_MAX, Math.max(CAM_EL_MIN, camOrbit.elT));
+  }
+  const k = Math.min(1, CAM_SLEW * dt);
+  camOrbit.az += (camOrbit.azT - camOrbit.az) * k;
+  camOrbit.el += (camOrbit.elT - camOrbit.el) * k;
+}
 // Eye distance is tied to zoom (DIST = CAM_DIST / zoom) for two reasons: it
 // keeps the perspective strength constant relative to the viewport at every
 // zoom level, and it guarantees the scene stays in front of the near plane when
@@ -81,9 +150,9 @@ const camBasis = { fx:0, fy:0, fz:0, rx:0, ry:0, rz:0, ux:0, uy:0, uz:0,
 
 function updateCamBasis() {
   const dist = CAM_DIST / cam.zoom;
-  const ce = Math.cos(CAM_EL), se = Math.sin(CAM_EL);
+  const ce = Math.cos(camOrbit.el), se = Math.sin(camOrbit.el);
   // Offset from the look-at point to the eye.
-  const ox = ce * Math.sin(CAM_AZ), oy = ce * Math.cos(CAM_AZ), oz = se;
+  const ox = ce * Math.sin(camOrbit.az), oy = ce * Math.cos(camOrbit.az), oz = se;
   camBasis.ex = cam.x + ox * dist;
   camBasis.ey = cam.y + oy * dist;
   camBasis.ez = cam.z + oz * dist;
@@ -235,6 +304,7 @@ function initWorld() {
   // empty space with no scale reference in it. 0.25 frames ~1600, which is the
   // orbit itself: the grid, the star and the inner planet are all on screen.
   cam.zoom = 0.25;
+  camOrbitHome();
 }
 
 // ─── Physics ─────────────────────────────────────────────────────────────────
@@ -613,14 +683,17 @@ function drawShip() {
 const GRID_STEPS = [200, 400, 800, 1600, 3200, 6400, 12800];
 let showGrid = true;
 
+// The coarsest spacing that still keeps lines ~28px apart on screen. Shared
+// with the HUD, which reports it as a scale legend.
+function gridStep() {
+  for (const g of GRID_STEPS) if (g * cam.zoom >= 28) return g;
+  return GRID_STEPS[GRID_STEPS.length - 1];
+}
+
 function drawGrid() {
   if (!showGrid) return;
 
-  // Pick the coarsest spacing that still keeps lines ~28px apart on screen.
-  let step = GRID_STEPS[GRID_STEPS.length - 1];
-  for (const g of GRID_STEPS) {
-    if (g * cam.zoom >= 28) { step = g; break; }
-  }
+  const step = gridStep();
 
   // Enough half-extent to cover the viewport in either projection, capped so a
   // wide zoom-out cannot turn this into thousands of strokes.
@@ -666,16 +739,6 @@ function drawGrid() {
                   : 'rgba(90,140,200,' + (majY ? 0.15 : 0.07) + ')');
   }
 
-  // Scale legend, so the grid is a ruler and not just texture. It goes in the
-  // top-left readout column: the bottom-left hint list grows as controls are
-  // added, and anything parked near it eventually lands on top of a control.
-  ctx.fillStyle = 'rgba(100,140,190,0.6)';
-  ctx.font = '10px monospace';
-  ctx.fillText('GRID ' + step + 'u  z=0  [' + projMode + ']', 18, 84);
-  if (projMode !== 'persp') {
-    ctx.fillStyle = 'rgba(255,170,90,0.55)';
-    ctx.fillText('orthographic - no recession  [P]', 18, 96);
-  }
   ctx.restore();
 }
 
@@ -799,16 +862,37 @@ function drawHUD() {
     ctx.fillText(`FUEL EMPTY — DEATH IN ${Math.max(0,t)}s`, pad, pad + barH + 20);
   }
 
-  // Speed
-  const spd = Math.sqrt(ship.vx**2 + ship.vy**2 + ship.vz**2);
-  ctx.fillStyle = '#667799';
-  ctx.font = '11px monospace';
-  ctx.fillText(`SPD ${spd.toFixed(0)}`, pad, pad + barH + (ship.fuel <= 0 ? 44 : 20));
+  // ── Top-left readout column ────────────────────────────────────────────
+  // One advancing cursor, not hand-placed y constants. Those have now collided
+  // twice: the grid legend was drawn 4px from the `Q/E pitch` hint and painted
+  // over it, hiding a documented control; and the fuel-empty banner shifted
+  // SPD to y=76 and PITCH to y=92, straight through the legend at 84 and the
+  // projection note at 96 — a collision that only appeared once you ran out of
+  // fuel, which is exactly when you are not studying the HUD. Every line in
+  // this column now goes through `line()` and cannot overlap by construction.
+  let hudY = pad + barH + (ship.fuel <= 0 ? 44 : 20);
+  const line = (text, color, size) => {
+    ctx.fillStyle = color;
+    ctx.font = (size || 11) + 'px monospace';
+    ctx.fillText(text, pad, hudY);
+    hudY += (size || 11) + 5;
+  };
 
-  // Pitch indicator
-  ctx.fillStyle = '#88aacc';
-  const pitchPct = ship.pitch / PITCH_MAX;
-  ctx.fillText(`PITCH ${(ship.pitch * 180 / Math.PI).toFixed(1)}°`, pad, pad + barH + (ship.fuel <= 0 ? 60 : 36));
+  const spd = Math.sqrt(ship.vx**2 + ship.vy**2 + ship.vz**2);
+  line(`SPD ${spd.toFixed(0)}`, '#667799');
+  line(`PITCH ${(ship.pitch * 180 / Math.PI).toFixed(1)}°`, '#88aacc');
+  line(`GRID ${gridStep()}u  z=0  [${projMode}]`, 'rgba(100,140,190,0.6)', 10);
+  if (projMode === 'persp') {
+    // az is unbounded, so normalise for display only.
+    const azDeg = ((camOrbit.az * 180 / Math.PI) % 360 + 360) % 360;
+    const home = Math.abs(camOrbit.azT - CAM_AZ_HOME) < 1e-6 &&
+                 Math.abs(camOrbit.elT - CAM_EL_HOME) < 1e-6;
+    line(`CAM az ${azDeg.toFixed(0)}°  el ${(camOrbit.el * 180 / Math.PI).toFixed(0)}°`
+         + (home ? '' : '  [Home]'),
+         home ? 'rgba(100,140,190,0.6)' : 'rgba(120,220,255,0.75)', 10);
+  } else {
+    line('orthographic - no recession, no rotation  [P]', 'rgba(255,170,90,0.55)', 10);
+  }
 
   // Cheat mode label
   if (cheatMode) {
@@ -825,7 +909,9 @@ function drawHUD() {
   // Controls hint (bottom left)
   ctx.fillStyle = '#334466';
   ctx.font = '10px monospace';
-  const hints = ['W/S thrust', 'A/D yaw', 'Q/E pitch', 'X level off', 'Shift boost', '-/= zoom', 'G grid', 'P persp/obliq/iso', '` cheat', 'R restart', 'Esc pause'];
+  const hints = ['W/S thrust', 'A/D yaw', 'Q/E pitch', 'X level off', 'Shift boost',
+                 '←/→ orbit cam', '↑/↓ cam height', 'Home reset cam', '-/= zoom',
+                 'G grid', 'P persp/obliq/iso', '` cheat', 'R restart', 'Esc pause'];
   hints.forEach((h, i) => ctx.fillText(h, pad, H - pad - (hints.length - 1 - i) * 14));
 }
 
@@ -863,6 +949,11 @@ function render(timestamp) {
   if (gameState === 'playing') {
     updatePhysics(dt);
   }
+
+  // Camera orbit is driven here rather than in updatePhysics, which does not
+  // run while paused — looking around a frozen scene is exactly when you want
+  // to, and it costs nothing to allow.
+  updateCameraOrbit(dt);
 
   // The eye follows cam, which lerps toward the ship, so the basis is stale by
   // one frame unless it is rebuilt here — after updatePhysics, before any draw.
@@ -933,8 +1024,20 @@ function onKeyDown(e) {
   if (e.code === 'Minus') cam.zoom = Math.max(0.15, cam.zoom * 0.85);
   if (e.code === 'Equal') cam.zoom = Math.min(3.0,  cam.zoom * 1.18);
 
-  // Prevent scroll on space/arrows
-  if (['Space','ArrowUp','ArrowDown'].includes(e.code)) e.preventDefault();
+  // Azimuth is discrete, so it steps on the keydown and deliberately ignores
+  // the OS auto-repeat — holding an arrow at ~30 repeats/s would spin the view
+  // uncontrollably. One press, one 45 deg step. Elevation is continuous and is
+  // read from `keys` in updateCameraOrbit instead.
+  if (cameraCanRotate() && !e.repeat) {
+    if (e.code === 'ArrowLeft')  camOrbit.azT -= CAM_AZ_STEP;
+    if (e.code === 'ArrowRight') camOrbit.azT += CAM_AZ_STEP;
+  }
+  if (e.code === 'Home') camOrbitHome();
+
+  // Prevent scroll
+  if (['Space','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home'].includes(e.code)) {
+    e.preventDefault();
+  }
 }
 
 function onKeyUp(e) {
